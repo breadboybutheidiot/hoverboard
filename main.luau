@@ -1,89 +1,620 @@
+--!strict
+local ContextActionService = game:GetService("ContextActionService")
 local Players = game:GetService("Players")
-local UIS = game:GetService("UserInputService")
-local TS = game:GetService("TweenService")
-local Debris = game:GetService("Debris")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
 
-local player = Players.LocalPlayer
-local character = player.Character or player.CharacterAdded:Wait()
-local humanoid = character:WaitForChild("Humanoid")
-local root = character:WaitForChild("HumanoidRootPart")
-local cc = workspace.CurrentCamera
+local Janitor = require(ReplicatedStorage:WaitForChild("Janitor"))
+local Promise = require(ReplicatedStorage.Janitor:WaitForChild("Promise"))
 
-local gui = player:WaitForChild("PlayerGui"):WaitForChild("ScreenGui")
-local dashLabel = gui:WaitForChild("dashLabel")
-local jumpLabel = gui:WaitForChild("jumpLabel")
+local LOCAL_PLAYER = Players.LocalPlayer
+local RUNTIME_FOLDER_NAME = "LocalR15RagdollRuntime"
+local RAGDOLL_ATTRIBUTE = "ClientRagdolled"
+local TOGGLE_KEY = Enum.KeyCode.F
+local TOGGLE_ACTION_NAME = "ToggleLocalR15Ragdoll"
+local TOGGLE_ACTION_PRIORITY = 3000
+local SETUP_TIMEOUT = 12
+local PHYSICS_PULSE_INTERVAL = 0.2
 
-local DASH_SPEED = 50
-local DASH_TIME = 0.2
-local DASH_COOLDOWN = 1
-local DASH_FOV_TIME = 0.2
+-- Wait for these parts because an R15 character can finish loading over several frames.
+local REQUIRED_R15_PARTS = {
+	"HumanoidRootPart",
+	"Head",
+	"UpperTorso",
+	"LowerTorso",
+	"LeftUpperArm",
+	"LeftLowerArm",
+	"LeftHand",
+	"RightUpperArm",
+	"RightLowerArm",
+	"RightHand",
+	"LeftUpperLeg",
+	"LeftLowerLeg",
+	"LeftFoot",
+	"RightUpperLeg",
+	"RightLowerLeg",
+	"RightFoot",
+}
 
-local JUMP_POWER = 60
+-- Joint limits keep the ragdoll from twisting into angles that look completely broken.
+local JOINT_LIMITS: {[string]: {upper: number, twistLower: number, twistUpper: number, friction: number, radius: number}} = {
+	Neck = { upper = 35, twistLower = -35, twistUpper = 35, friction = 70, radius = 0.08 },
+	Waist = { upper = 35, twistLower = -25, twistUpper = 25, friction = 85, radius = 0.1 },
+	Root = { upper = 25, twistLower = -15, twistUpper = 15, friction = 100, radius = 0.12 },
+	LeftShoulder = { upper = 90, twistLower = -65, twistUpper = 65, friction = 45, radius = 0.08 },
+	RightShoulder = { upper = 90, twistLower = -65, twistUpper = 65, friction = 45, radius = 0.08 },
+	LeftElbow = { upper = 20, twistLower = -5, twistUpper = 135, friction = 35, radius = 0.06 },
+	RightElbow = { upper = 20, twistLower = -135, twistUpper = 5, friction = 35, radius = 0.06 },
+	LeftWrist = { upper = 35, twistLower = -30, twistUpper = 30, friction = 20, radius = 0.05 },
+	RightWrist = { upper = 35, twistLower = -30, twistUpper = 30, friction = 20, radius = 0.05 },
+	LeftHip = { upper = 70, twistLower = -45, twistUpper = 45, friction = 55, radius = 0.09 },
+	RightHip = { upper = 70, twistLower = -45, twistUpper = 45, friction = 55, radius = 0.09 },
+	LeftKnee = { upper = 18, twistLower = -5, twistUpper = 125, friction = 45, radius = 0.07 },
+	RightKnee = { upper = 18, twistLower = -125, twistUpper = 5, friction = 45, radius = 0.07 },
+	LeftAnkle = { upper = 35, twistLower = -25, twistUpper = 25, friction = 30, radius = 0.06 },
+	RightAnkle = { upper = 35, twistLower = -25, twistUpper = 25, friction = 30, radius = 0.06 },
+}
 
-local canDash = true
+-- Small invisible colliders on hands and feet give the limb ends better contact with floors and walls.
+local END_COLLIDER_SPECS: {[string]: {name: string, scale: Vector3, minSize: Vector3, offset: CFrame}} = {
+	LeftHand = { name = "LeftHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
+	RightHand = { name = "RightHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
+	LeftFoot = { name = "LeftFootEndCollider", scale = Vector3.new(1.1, 1, 1.25), minSize = Vector3.new(0.75, 0.45, 0.95), offset = CFrame.new(0, -0.08, -0.08) },
+	RightFoot = { name = "RightFootEndCollider", scale = Vector3.new(1.1, 1, 1.25), minSize = Vector3.new(0.75, 0.45, 0.95), offset = CFrame.new(0, -0.08, -0.08) },
+}
 
-local function setup(char)
-	character = char
-	humanoid = char:WaitForChild("Humanoid")
-	root = char:WaitForChild("HumanoidRootPart")
+type DriverRecord = {
+	name: string,
+	instance: Instance,
+	kind: "Motor6D" | "AnimationConstraint",
+	originalEnabled: boolean,
+}
+
+type Controller = {
+	character: Model,
+	humanoid: Humanoid,
+	rootPart: BasePart,
+	janitor: any,
+	runtimeJanitor: any,
+	runtimeFolder: Folder,
+	drivers: {DriverRecord},
+	sockets: {BallSocketConstraint},
+	colliders: {BasePart},
+	attachments: {Attachment},
+	ragdolled: boolean,
+	lastPhysicsPulse: number,
+}
+
+local RagdollController = {}
+RagdollController.__index = RagdollController
+
+local activeController: Controller? = nil
+
+-- rootJanitor lives for the whole LocalScript, while characterJanitor is reset on each respawn.
+local rootJanitor = Janitor.new()
+local characterJanitor = Janitor.new()
+
+local function getJointLimits(jointName: string)
+	return JOINT_LIMITS[jointName] or { upper = 45, twistLower = -45, twistUpper = 45, friction = 40, radius = 0.06 }
 end
 
-player.CharacterAdded:Connect(setup)
+local function isSupportedJointName(jointName: string): boolean
+	return jointName == "Root" or JOINT_LIMITS[jointName] ~= nil
+end
 
-UIS.InputBegan:Connect(function(input, gpe)
-	if gpe then return end
+local function maxVector3(left: Vector3, right: Vector3): Vector3
+	return Vector3.new(math.max(left.X, right.X), math.max(left.Y, right.Y), math.max(left.Z, right.Z))
+end
 
-	if input.KeyCode == Enum.KeyCode.Space then
-		humanoid:ChangeState(Enum.HumanoidStateType.Jumping)
+local function scaledColliderSize(sourceSize: Vector3, scale: Vector3, minimum: Vector3): Vector3
+	return maxVector3(Vector3.new(sourceSize.X * scale.X, sourceSize.Y * scale.Y, sourceSize.Z * scale.Z), minimum)
+end
 
-		root.AssemblyLinearVelocity = Vector3.new(
-			root.AssemblyLinearVelocity.X,
-			JUMP_POWER,
-			root.AssemblyLinearVelocity.Z
-		)
+local function getBasePart(character: Model, partName: string): BasePart?
+	local object = character:FindFirstChild(partName)
+	if object and object:IsA("BasePart") then
+		return object
 	end
-end)
+	return nil
+end
 
-local function dash()
-	if not canDash then return end
-	canDash = false
-
-	local direction = humanoid.MoveDirection
-	if direction.Magnitude == 0 then
-		direction = root.CFrame.LookVector
-	end
-
-	script.Dash:Play()
-
-	TS:Create(cc, TweenInfo.new(DASH_FOV_TIME), {FieldOfView = 100}):Play()
-	task.delay(DASH_FOV_TIME, function()
-		TS:Create(cc, TweenInfo.new(DASH_FOV_TIME), {FieldOfView = 70}):Play()
-	end)
-
-	local bodyVelocity = Instance.new("BodyVelocity")
-	bodyVelocity.MaxForce = Vector3.new(1, 0, 1) * 100000
-	bodyVelocity.Velocity = direction.Unit * DASH_SPEED
-	bodyVelocity.Parent = root
-
-	Debris:AddItem(bodyVelocity, DASH_TIME)
-
-	task.spawn(function()
-		for i = DASH_COOLDOWN, 0, -0.1 do
-			dashLabel.Text = "Dash: " .. string.format("%.1f", i)
-			task.wait(0.1)
+local function allRequiredPartsReady(character: Model): boolean
+	for _, partName in REQUIRED_R15_PARTS do
+		if not getBasePart(character, partName) then
+			return false
 		end
-		dashLabel.Text = "Dash: READY"
-	end)
+	end
+	return true
+end
 
-	task.delay(DASH_COOLDOWN, function()
-		canDash = true
+local function getHumanoid(character: Model): Humanoid?
+	local humanoid = character:FindFirstChildOfClass("Humanoid")
+	if humanoid and humanoid.RigType == Enum.HumanoidRigType.R15 then
+		return humanoid
+	end
+	return nil
+end
+
+local function getRootPart(character: Model): BasePart?
+	return getBasePart(character, "HumanoidRootPart")
+end
+
+-- Newer R15 rigs can use AnimationConstraint joints, so attachment reads are wrapped in pcall.
+local function safeGetAnimationAttachment(animationConstraint: Instance, propertyName: string): Attachment?
+	local ok, value = pcall(function()
+		return (animationConstraint :: any)[propertyName]
+	end)
+	if ok and typeof(value) == "Instance" and value:IsA("Attachment") then
+		return value
+	end
+	return nil
+end
+
+local function isRagdollMotor(object: Instance): boolean
+	if not object:IsA("Motor6D") then
+		return false
+	end
+	return object.Part0 ~= nil and object.Part1 ~= nil and isSupportedJointName(object.Name)
+end
+
+local function isRagdollAnimationConstraint(object: Instance): boolean
+	if object.ClassName ~= "AnimationConstraint" then
+		return false
+	end
+	if not isSupportedJointName(object.Name) then
+		return false
+	end
+	return safeGetAnimationAttachment(object, "Attachment0") ~= nil and safeGetAnimationAttachment(object, "Attachment1") ~= nil
+end
+
+local function collectMotorDrivers(character: Model): {Motor6D}
+	local motors = {}
+	for _, object in character:GetDescendants() do
+		if isRagdollMotor(object) then
+			table.insert(motors, object :: Motor6D)
+		end
+	end
+	table.sort(motors, function(left, right)
+		return left.Name < right.Name
+	end)
+	return motors
+end
+
+local function collectAnimationDrivers(character: Model): {Instance}
+	local drivers = {}
+	for _, object in character:GetDescendants() do
+		if isRagdollAnimationConstraint(object) then
+			table.insert(drivers, object)
+		end
+	end
+	table.sort(drivers, function(left, right)
+		return left.Name < right.Name
+	end)
+	return drivers
+end
+
+local function hasAnyRigDriver(character: Model): boolean
+	return #collectMotorDrivers(character) > 0 or #collectAnimationDrivers(character) > 0
+end
+
+-- The same BallSocket setup works for both old Motor6D rigs and newer constraint-based rigs.
+local function applySocketLimits(socket: BallSocketConstraint, jointName: string)
+	local limits = getJointLimits(jointName)
+	socket.LimitsEnabled = true
+	socket.UpperAngle = limits.upper
+	socket.TwistLimitsEnabled = true
+	socket.TwistLowerAngle = limits.twistLower
+	socket.TwistUpperAngle = limits.twistUpper
+	socket.MaxFrictionTorque = limits.friction
+	socket.Radius = limits.radius
+	socket.Restitution = 0
+end
+
+local function socketUsesAttachments(socket: Instance, attachment0: Attachment, attachment1: Attachment): boolean
+	return socket:IsA("BallSocketConstraint") and socket.Attachment0 == attachment0 and socket.Attachment1 == attachment1
+end
+
+local function findSocketNearAttachment(parent: Instance?, socketName: string, attachment0: Attachment, attachment1: Attachment): BallSocketConstraint?
+	if not parent then
+		return nil
+	end
+	local direct = parent:FindFirstChild(socketName)
+	if direct and socketUsesAttachments(direct, attachment0, attachment1) then
+		return direct :: BallSocketConstraint
+	end
+	for _, child in parent:GetChildren() do
+		if socketUsesAttachments(child, attachment0, attachment1) then
+			return child :: BallSocketConstraint
+		end
+	end
+	return nil
+end
+
+-- Roblox already creates some BallSockets for upgraded avatar joints, so reuse them when possible.
+local function findExistingAnimationSocket(character: Model, driver: Instance): BallSocketConstraint?
+	local attachment0 = safeGetAnimationAttachment(driver, "Attachment0")
+	local attachment1 = safeGetAnimationAttachment(driver, "Attachment1")
+	if not attachment0 or not attachment1 then
+		return nil
+	end
+	local socketName = driver.Name .. "BallSocket"
+	return findSocketNearAttachment(attachment1.Parent, socketName, attachment0, attachment1)
+		or findSocketNearAttachment(attachment0.Parent, socketName, attachment0, attachment1)
+		or (function(): BallSocketConstraint?
+			for _, object in character:GetDescendants() do
+				if object.Name == socketName and socketUsesAttachments(object, attachment0, attachment1) then
+					return object :: BallSocketConstraint
+				end
+			end
+			return nil
+		end)()
+end
+
+local function createMotorSocket(controller: Controller, motor: Motor6D): BallSocketConstraint
+	local attachment0 = Instance.new("Attachment")
+	attachment0.Name = motor.Name .. "LocalRagdollAttachment0"
+	attachment0.CFrame = motor.C0
+	attachment0.Parent = motor.Part0
+	controller.runtimeJanitor:Add(attachment0, "Destroy")
+	table.insert(controller.attachments, attachment0)
+
+	local attachment1 = Instance.new("Attachment")
+	attachment1.Name = motor.Name .. "LocalRagdollAttachment1"
+	attachment1.CFrame = motor.C1
+	attachment1.Parent = motor.Part1
+	controller.runtimeJanitor:Add(attachment1, "Destroy")
+	table.insert(controller.attachments, attachment1)
+
+	local socket = Instance.new("BallSocketConstraint")
+	socket.Name = motor.Name .. "LocalRagdollSocket"
+	socket.Attachment0 = attachment0
+	socket.Attachment1 = attachment1
+	socket.Enabled = false
+	applySocketLimits(socket, motor.Name)
+	socket.Parent = controller.runtimeFolder
+	controller.runtimeJanitor:Add(socket, "Destroy")
+	return socket
+end
+
+local function createAnimationSocket(controller: Controller, driver: Instance): BallSocketConstraint?
+	local existing = findExistingAnimationSocket(controller.character, driver)
+	if existing then
+		applySocketLimits(existing, driver.Name)
+		existing.Enabled = false
+		return existing
+	end
+	local attachment0 = safeGetAnimationAttachment(driver, "Attachment0")
+	local attachment1 = safeGetAnimationAttachment(driver, "Attachment1")
+	if not attachment0 or not attachment1 then
+		return nil
+	end
+	local socket = Instance.new("BallSocketConstraint")
+	socket.Name = driver.Name .. "LocalRagdollSocket"
+	socket.Attachment0 = attachment0
+	socket.Attachment1 = attachment1
+	socket.Enabled = false
+	applySocketLimits(socket, driver.Name)
+	socket.Parent = controller.runtimeFolder
+	controller.runtimeJanitor:Add(socket, "Destroy")
+	return socket
+end
+
+local function setDriverEnabled(record: DriverRecord, enabled: boolean)
+	local driver = record.instance
+	if not driver.Parent then
+		return
+	end
+	local ok = pcall(function()
+		(driver :: any).Enabled = enabled
+	end)
+	if not ok then
+		warn("Ragdoll driver could not be toggled:", driver:GetFullName())
+	end
+end
+
+local function setPartRagdollCollision(part: BasePart, enabled: boolean)
+	part.CanCollide = enabled
+	part.CanTouch = enabled
+	part.CanQuery = enabled
+end
+
+local function configureCharacterPart(part: BasePart)
+	part.CanCollide = false
+	part.CanTouch = true
+	part.CanQuery = true
+	part.Massless = false
+end
+
+local function createEndCollider(controller: Controller, limb: BasePart, spec)
+	local collider = Instance.new("Part")
+	collider.Name = spec.name
+	collider.Size = scaledColliderSize(limb.Size, spec.scale, spec.minSize)
+	collider.CFrame = limb.CFrame * spec.offset
+	collider.Transparency = 1
+	collider.Anchored = false
+	collider.Massless = true
+	collider.CanCollide = false
+	collider.CanTouch = false
+	collider.CanQuery = false
+	collider.CastShadow = false
+	collider.CustomPhysicalProperties = PhysicalProperties.new(0.8, 0.85, 0, 1, 1)
+	collider.Parent = controller.runtimeFolder
+
+	local weld = Instance.new("WeldConstraint")
+	weld.Name = spec.name .. "Weld"
+	weld.Part0 = limb
+	weld.Part1 = collider
+	weld.Parent = collider
+
+	controller.runtimeJanitor:Add(collider, "Destroy")
+	table.insert(controller.colliders, collider)
+end
+
+local function setCharacterAssemblyVelocity(character: Model, multiplier: number)
+	for _, object in character:GetDescendants() do
+		if object:IsA("BasePart") then
+			object.AssemblyLinearVelocity *= multiplier
+			object.AssemblyAngularVelocity *= multiplier
+		end
+	end
+end
+
+local function alignRootUpright(rootPart: BasePart)
+	local _, yaw = rootPart.CFrame:ToEulerAnglesYXZ()
+	rootPart.CFrame = CFrame.new(rootPart.Position + Vector3.new(0, 1.5, 0)) * CFrame.Angles(0, yaw, 0)
+end
+
+-- Do not build ragdoll data until the avatar, Humanoid, and joint drivers actually exist.
+local function waitForCharacterReady(character: Model)
+	return Promise.new(function(resolve, reject, onCancel)
+		local cancelled = false
+		onCancel(function()
+			cancelled = true
+		end)
+		local started = os.clock()
+		while character.Parent and not cancelled do
+			local humanoid = getHumanoid(character)
+			local rootPart = getRootPart(character)
+			if humanoid and rootPart and allRequiredPartsReady(character) and hasAnyRigDriver(character) then
+				resolve(character, humanoid, rootPart)
+				return
+			end
+			if os.clock() - started > SETUP_TIMEOUT then
+				reject("Timed out while waiting for a complete local R15 character rig")
+				return
+			end
+			task.wait()
+		end
+		if cancelled then
+			reject("Character setup promise was cancelled")
+		else
+			reject("Character was removed before ragdoll setup completed")
+		end
 	end)
 end
 
-UIS.InputBegan:Connect(function(input, gpe)
-	if gpe then return end
+function RagdollController.new(character: Model, humanoid: Humanoid, rootPart: BasePart): Controller
+	local self = setmetatable({}, RagdollController) :: any
+	self.character = character
+	self.humanoid = humanoid
+	self.rootPart = rootPart
+	self.janitor = Janitor.new()
+	self.runtimeJanitor = Janitor.new()
+	self.runtimeFolder = Instance.new("Folder")
+	self.runtimeFolder.Name = RUNTIME_FOLDER_NAME
+	self.runtimeFolder.Parent = character
+	self.drivers = {}
+	self.sockets = {}
+	self.colliders = {}
+	self.attachments = {}
+	self.ragdolled = false
+	self.lastPhysicsPulse = 0
+	self.janitor:Add(self.runtimeJanitor, "Destroy")
+	self.janitor:Add(self.runtimeFolder, "Destroy")
+	self.janitor:LinkToInstance(character)
+	self:build()
+	return self
+end
 
-	if input.KeyCode == Enum.KeyCode.Q then
-		dash()
+function RagdollController:build()
+	-- Runtime objects live under the character, so temporary parts and constraints follow its lifetime.
+	self.character:SetAttribute(RAGDOLL_ATTRIBUTE, false)
+	self.humanoid.BreakJointsOnDeath = false
+	self.humanoid.RequiresNeck = false
+
+	for _, object in self.character:GetDescendants() do
+		if object:IsA("BasePart") then
+			configureCharacterPart(object)
+		end
 	end
-end)
+
+	for _, motor in collectMotorDrivers(self.character) do
+		local socket = createMotorSocket(self, motor)
+		table.insert(self.sockets, socket)
+		table.insert(self.drivers, { name = motor.Name, instance = motor, kind = "Motor6D", originalEnabled = motor.Enabled })
+	end
+
+	for _, driver in collectAnimationDrivers(self.character) do
+		local socket = createAnimationSocket(self, driver)
+		if socket then
+			table.insert(self.sockets, socket)
+		end
+		local ok, enabled = pcall(function()
+			return (driver :: any).Enabled
+		end)
+		table.insert(self.drivers, { name = driver.Name, instance = driver, kind = "AnimationConstraint", originalEnabled = if ok then enabled else true })
+	end
+
+	for limbName, spec in END_COLLIDER_SPECS do
+		local limb = getBasePart(self.character, limbName)
+		if limb then
+			createEndCollider(self, limb, spec)
+		end
+	end
+
+	self.janitor:Add(self.humanoid.Died:Connect(function()
+		self:enable()
+	end), "Disconnect")
+
+	self.janitor:Add(self.character:GetAttributeChangedSignal(RAGDOLL_ATTRIBUTE):Connect(function()
+		local requested = self.character:GetAttribute(RAGDOLL_ATTRIBUTE) == true
+		if requested then
+			self:enable()
+		else
+			self:disable()
+		end
+	end), "Disconnect")
+
+	self.janitor:Add(RunService.Heartbeat:Connect(function()
+		self:heartbeat()
+	end), "Disconnect")
+end
+
+function RagdollController:heartbeat()
+	if not self.ragdolled then
+		return
+	end
+	local now = os.clock()
+	if now - self.lastPhysicsPulse < PHYSICS_PULSE_INTERVAL then
+		return
+	end
+	self.lastPhysicsPulse = now
+	if self.humanoid.Health > 0 then
+		self.humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+	end
+end
+
+function RagdollController:setSocketsEnabled(enabled: boolean)
+	for _, socket in self.sockets do
+		if socket.Parent then
+			socket.Enabled = enabled
+		end
+	end
+end
+
+function RagdollController:setDriversEnabled(enabled: boolean)
+	for _, record in self.drivers do
+		setDriverEnabled(record, enabled and record.originalEnabled or false)
+	end
+end
+
+function RagdollController:setEndCollidersEnabled(enabled: boolean)
+	for _, collider in self.colliders do
+		if collider.Parent then
+			setPartRagdollCollision(collider, enabled)
+		end
+	end
+end
+
+function RagdollController:enable()
+	-- When ragdoll starts, animation drivers turn off and physics sockets take over the body.
+	if self.ragdolled then
+		return
+	end
+	self.ragdolled = true
+	self.character:SetAttribute(RAGDOLL_ATTRIBUTE, true)
+	self.humanoid.AutoRotate = false
+	self.humanoid.PlatformStand = true
+	self.humanoid:ChangeState(Enum.HumanoidStateType.Physics)
+	self:setSocketsEnabled(true)
+	self:setDriversEnabled(false)
+	self:setEndCollidersEnabled(true)
+end
+
+function RagdollController:disable()
+	-- When recovering, restore the joint drivers first, then damp velocity and bring the Humanoid back up.
+	if not self.ragdolled then
+		return
+	end
+	if self.humanoid.Health <= 0 then
+		return
+	end
+	self.ragdolled = false
+	self:setDriversEnabled(true)
+	self:setSocketsEnabled(false)
+	self:setEndCollidersEnabled(false)
+	setCharacterAssemblyVelocity(self.character, 0.35)
+	alignRootUpright(self.rootPart)
+	self.humanoid.PlatformStand = false
+	self.humanoid.AutoRotate = true
+	self.humanoid:ChangeState(Enum.HumanoidStateType.GettingUp)
+	self.character:SetAttribute(RAGDOLL_ATTRIBUTE, false)
+end
+
+function RagdollController:toggle()
+	if self.ragdolled then
+		self:disable()
+	else
+		self:enable()
+	end
+end
+
+function RagdollController:destroy()
+	self:disabledBeforeDestroy()
+	self.janitor:Destroy()
+end
+
+function RagdollController:disabledBeforeDestroy()
+	if self.humanoid and self.humanoid.Parent and self.humanoid.Health > 0 then
+		self:setDriversEnabled(true)
+		self:setSocketsEnabled(false)
+		self:setEndCollidersEnabled(false)
+		self.humanoid.PlatformStand = false
+		self.humanoid.AutoRotate = true
+	end
+end
+
+-- Each respawn gets a fresh ragdoll setup for the new Character model.
+local function attachCharacter(character: Model)
+	characterJanitor:Cleanup()
+	activeController = nil
+	local setupPromise = waitForCharacterReady(character):andThen(function(readyCharacter: Model, humanoid: Humanoid, rootPart: BasePart)
+		if activeController then
+			activeController:destroy()
+		end
+		activeController = RagdollController.new(readyCharacter, humanoid, rootPart)
+		characterJanitor:Add(activeController, "destroy")
+	end):catch(function(message)
+		warn("Local R15 ragdoll setup failed:", message)
+	end)
+	characterJanitor:AddPromise(setupPromise)
+end
+
+local function toggleActiveController()
+	if activeController then
+		activeController:toggle()
+	else
+		warn("Ragdoll toggle was pressed before the local R15 controller finished setup")
+	end
+end
+
+-- ContextActionService handles window focus changes more reliably than raw InputBegan here.
+local function bindToggleAction()
+	ContextActionService:UnbindAction(TOGGLE_ACTION_NAME)
+	ContextActionService:BindActionAtPriority(TOGGLE_ACTION_NAME, function(_, inputState)
+		if inputState ~= Enum.UserInputState.Begin then
+			return Enum.ContextActionResult.Sink
+		end
+		toggleActiveController()
+		return Enum.ContextActionResult.Sink
+	end, false, TOGGLE_ACTION_PRIORITY, TOGGLE_KEY)
+end
+
+if LOCAL_PLAYER.Character then
+	attachCharacter(LOCAL_PLAYER.Character)
+end
+
+rootJanitor:Add(LOCAL_PLAYER.CharacterAdded:Connect(function(character)
+	attachCharacter(character)
+end), "Disconnect")
+
+bindToggleAction()
+rootJanitor:Add(function()
+	ContextActionService:UnbindAction(TOGGLE_ACTION_NAME)
+end, true)
+
+rootJanitor:Add(UserInputService.WindowFocused:Connect(function()
+	-- After alt-tab or minimizing, Studio can lose input bindings, so refresh this one on focus.
+	bindToggleAction()
+end), "Disconnect")
