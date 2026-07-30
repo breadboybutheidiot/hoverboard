@@ -1,30 +1,30 @@
 --!strict
--- Connected Discord-GitHub
--- This LocalScript owns only the local player's ragdoll. Keeping the effect client-side makes the F-key toggle feel instant,
--- while the character attribute still gives the rest of this script a single source of truth for the current ragdoll state.
+
+--Connected Discord-GitHub
+
 local ContextActionService = game:GetService("ContextActionService")
+local HapticService = game:GetService("HapticService")
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
 
--- Janitor is used heavily because the character is recreated on every respawn. Anything created for one character
--- should disappear with that character instead of leaking constraints, event connections, or invisible collider parts.
 local Janitor = require(ReplicatedStorage:WaitForChild("Janitor"))
 local Promise = require(ReplicatedStorage.Janitor:WaitForChild("Promise"))
 
--- These constants collect the names and timings that must stay consistent across the setup, toggle, and cleanup paths.
--- Keeping them here avoids hidden string mismatches when the controller stores runtime objects or binds input.
 local LOCAL_PLAYER = Players.LocalPlayer
 local RUNTIME_FOLDER_NAME = "LocalR15RagdollRuntime"
 local RAGDOLL_ATTRIBUTE = "ClientRagdolled"
 local TOGGLE_KEY = Enum.KeyCode.F
+local TOGGLE_GAMEPAD_KEY = Enum.KeyCode.ButtonX
 local TOGGLE_ACTION_NAME = "ToggleLocalR15Ragdoll"
 local TOGGLE_ACTION_PRIORITY = 3000
+local TOUCH_BUTTON_POSITION = UDim2.fromScale(0.82, 0.72)
+local HAPTIC_DURATION = 0.08
 local SETUP_TIMEOUT = 12
 local PHYSICS_PULSE_INTERVAL = 0.2
 
--- Wait for these parts because an R15 character can finish loading over several frames.
+-- R15 parts do not always arrive in the same frame.
 local REQUIRED_R15_PARTS = {
 	"HumanoidRootPart",
 	"Head",
@@ -44,7 +44,7 @@ local REQUIRED_R15_PARTS = {
 	"RightFoot",
 }
 
--- Joint limits keep the ragdoll from twisting into angles that look completely broken.
+-- Mostly visual tuning. The limits stop elbows and knees from folding backwards.
 local JOINT_LIMITS: {[string]: {upper: number, twistLower: number, twistUpper: number, friction: number, radius: number}} = {
 	Neck = { upper = 35, twistLower = -35, twistUpper = 35, friction = 70, radius = 0.08 },
 	Waist = { upper = 35, twistLower = -25, twistUpper = 25, friction = 85, radius = 0.1 },
@@ -63,7 +63,6 @@ local JOINT_LIMITS: {[string]: {upper: number, twistLower: number, twistUpper: n
 	RightAnkle = { upper = 35, twistLower = -25, twistUpper = 25, friction = 30, radius = 0.06 },
 }
 
--- Small invisible colliders on hands and feet give the limb ends better contact with floors and walls.
 local END_COLLIDER_SPECS: {[string]: {name: string, scale: Vector3, minSize: Vector3, offset: CFrame}} = {
 	LeftHand = { name = "LeftHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
 	RightHand = { name = "RightHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
@@ -71,8 +70,6 @@ local END_COLLIDER_SPECS: {[string]: {name: string, scale: Vector3, minSize: Vec
 	RightFoot = { name = "RightFootEndCollider", scale = Vector3.new(1.1, 1, 1.25), minSize = Vector3.new(0.75, 0.45, 0.95), offset = CFrame.new(0, -0.08, -0.08) },
 }
 
--- DriverRecord remembers each original animation driver and whether it was enabled before ragdolling.
--- That lets recovery restore the avatar's previous rig state instead of assuming every joint should be re-enabled.
 type DriverRecord = {
 	name: string,
 	instance: Instance,
@@ -80,8 +77,6 @@ type DriverRecord = {
 	originalEnabled: boolean,
 }
 
--- Controller groups every piece of state for one character model. The script creates a new controller per respawn,
--- so all ragdoll constraints, colliders, and event connections can be cleaned up together.
 type Controller = {
 	character: Model,
 	humanoid: Humanoid,
@@ -102,24 +97,17 @@ RagdollController.__index = RagdollController
 
 local activeController: Controller? = nil
 
--- rootJanitor lives for the whole LocalScript, while characterJanitor is reset on each respawn.
 local rootJanitor = Janitor.new()
 local characterJanitor = Janitor.new()
 
--- Unknown supported joints fall back to conservative limits. This keeps custom or renamed joints usable without
--- allowing them to swing so freely that the body becomes unstable.
 local function getJointLimits(jointName: string)
 	return JOINT_LIMITS[jointName] or { upper = 45, twistLower = -45, twistUpper = 45, friction = 40, radius = 0.06 }
 end
 
--- Only joints with known physical limits are converted into ragdoll sockets. This avoids accidentally disabling
--- non-body motors that might belong to tools, accessories, or unrelated character scripts.
 local function isSupportedJointName(jointName: string): boolean
 	return jointName == "Root" or JOINT_LIMITS[jointName] ~= nil
 end
 
--- Collider sizing is based on avatar body proportions but clamped to a minimum size. Tiny hands or feet need enough
--- contact surface to stop them from tunneling through the ground during local physics simulation.
 local function maxVector3(left: Vector3, right: Vector3): Vector3
 	return Vector3.new(math.max(left.X, right.X), math.max(left.Y, right.Y), math.max(left.Z, right.Z))
 end
@@ -128,8 +116,6 @@ local function scaledColliderSize(sourceSize: Vector3, scale: Vector3, minimum: 
 	return maxVector3(Vector3.new(sourceSize.X * scale.X, sourceSize.Y * scale.Y, sourceSize.Z * scale.Z), minimum)
 end
 
--- Character lookup helpers return typed parts only after validating class names. R15 avatars can contain attachments,
--- accessories, or folders with similar names, and those should not be treated as physics bodies.
 local function getBasePart(character: Model, partName: string): BasePart?
 	local object = character:FindFirstChild(partName)
 	if object and object:IsA("BasePart") then
@@ -159,7 +145,7 @@ local function getRootPart(character: Model): BasePart?
 	return getBasePart(character, "HumanoidRootPart")
 end
 
--- Newer R15 rigs can use AnimationConstraint joints, so attachment reads are wrapped in pcall.
+-- AnimationConstraint is newer than Motor6D, so read its attachments defensively.
 local function safeGetAnimationAttachment(animationConstraint: Instance, propertyName: string): Attachment?
 	local ok, value = pcall(function()
 		return (animationConstraint :: any)[propertyName]
@@ -170,8 +156,6 @@ local function safeGetAnimationAttachment(animationConstraint: Instance, propert
 	return nil
 end
 
--- A Motor6D is useful for ragdolling only when it connects two real body parts and maps to a body joint we know how
--- to limit. Filtering here keeps the later build step simple and predictable.
 local function isRagdollMotor(object: Instance): boolean
 	if not object:IsA("Motor6D") then
 		return false
@@ -179,8 +163,6 @@ local function isRagdollMotor(object: Instance): boolean
 	return object.Part0 ~= nil and object.Part1 ~= nil and isSupportedJointName(object.Name)
 end
 
--- Some newer avatar rigs drive animation through AnimationConstraint instances instead of classic Motor6Ds. This check
--- accepts those rigs only when both attachments are readable, because the ragdoll socket depends on those exact anchors.
 local function isRagdollAnimationConstraint(object: Instance): boolean
 	if object.ClassName ~= "AnimationConstraint" then
 		return false
@@ -191,8 +173,6 @@ local function isRagdollAnimationConstraint(object: Instance): boolean
 	return safeGetAnimationAttachment(object, "Attachment0") ~= nil and safeGetAnimationAttachment(object, "Attachment1") ~= nil
 end
 
--- Driver collection is sorted by name so the runtime setup is deterministic. That makes debugging easier when Studio
--- shows many generated attachments and sockets under the character.
 local function collectMotorDrivers(character: Model): {Motor6D}
 	local motors = {}
 	for _, object in character:GetDescendants() do
@@ -223,7 +203,6 @@ local function hasAnyRigDriver(character: Model): boolean
 	return #collectMotorDrivers(character) > 0 or #collectAnimationDrivers(character) > 0
 end
 
--- The same BallSocket setup works for both old Motor6D rigs and newer constraint-based rigs.
 local function applySocketLimits(socket: BallSocketConstraint, jointName: string)
 	local limits = getJointLimits(jointName)
 	socket.LimitsEnabled = true
@@ -236,8 +215,6 @@ local function applySocketLimits(socket: BallSocketConstraint, jointName: string
 	socket.Restitution = 0
 end
 
--- Sockets are matched by their actual attachments, not just by name. Names can collide on custom avatars, while the
--- attachment pair proves the socket controls the same joint the animation driver uses.
 local function socketUsesAttachments(socket: Instance, attachment0: Attachment, attachment1: Attachment): boolean
 	return socket:IsA("BallSocketConstraint") and socket.Attachment0 == attachment0 and socket.Attachment1 == attachment1
 end
@@ -258,7 +235,24 @@ local function findSocketNearAttachment(parent: Instance?, socketName: string, a
 	return nil
 end
 
--- Roblox already creates some BallSockets for upgraded avatar joints, so reuse them when possible.
+-- Usually the socket sits next to an attachment. This is the slower fallback for custom rigs.
+local function findSocketInCharacter(
+	character: Model,
+	socketName: string,
+	attachment0: Attachment,
+	attachment1: Attachment
+): BallSocketConstraint?
+	for _, object in character:GetDescendants() do
+		if object.Name ~= socketName then
+			continue
+		end
+		if socketUsesAttachments(object, attachment0, attachment1) then
+			return object :: BallSocketConstraint
+		end
+	end
+	return nil
+end
+
 local function findExistingAnimationSocket(character: Model, driver: Instance): BallSocketConstraint?
 	local attachment0 = safeGetAnimationAttachment(driver, "Attachment0")
 	local attachment1 = safeGetAnimationAttachment(driver, "Attachment1")
@@ -266,20 +260,18 @@ local function findExistingAnimationSocket(character: Model, driver: Instance): 
 		return nil
 	end
 	local socketName = driver.Name .. "BallSocket"
-	return findSocketNearAttachment(attachment1.Parent, socketName, attachment0, attachment1)
-		or findSocketNearAttachment(attachment0.Parent, socketName, attachment0, attachment1)
-		or (function(): BallSocketConstraint?
-			for _, object in character:GetDescendants() do
-				if object.Name == socketName and socketUsesAttachments(object, attachment0, attachment1) then
-					return object :: BallSocketConstraint
-				end
-			end
-			return nil
-		end)()
+	local nearAttachment1 = findSocketNearAttachment(attachment1.Parent, socketName, attachment0, attachment1)
+	if nearAttachment1 then
+		return nearAttachment1
+	end
+	local nearAttachment0 = findSocketNearAttachment(attachment0.Parent, socketName, attachment0, attachment1)
+	if nearAttachment0 then
+		return nearAttachment0
+	end
+	return findSocketInCharacter(character, socketName, attachment0, attachment1)
 end
 
--- Motor6D rigs do not already have physics attachments at the animated joint pivots, so this path creates temporary
--- attachments from C0 and C1. When the motor is disabled, the BallSocket takes over at the same pivot points.
+-- Motor6D is not a physical joint. These attachments copy its pivot so the socket can take over.
 local function createMotorSocket(controller: Controller, motor: Motor6D): BallSocketConstraint
 	local attachment0 = Instance.new("Attachment")
 	attachment0.Name = motor.Name .. "LocalRagdollAttachment0"
@@ -306,8 +298,7 @@ local function createMotorSocket(controller: Controller, motor: Motor6D): BallSo
 	return socket
 end
 
--- AnimationConstraint rigs often ship with reusable BallSockets already placed on the avatar. Reusing them avoids
--- duplicate constraints fighting over the same attachments, while still applying this script's limits.
+-- Some avatars already have the right socket. Reusing it avoids two constraints fighting each other.
 local function createAnimationSocket(controller: Controller, driver: Instance): BallSocketConstraint?
 	local existing = findExistingAnimationSocket(controller.character, driver)
 	if existing then
@@ -331,8 +322,6 @@ local function createAnimationSocket(controller: Controller, driver: Instance): 
 	return socket
 end
 
--- Driver toggles are wrapped because Motor6D and AnimationConstraint expose Enabled similarly but not identically.
--- A failed toggle should warn and leave the rest of the ragdoll running instead of breaking the whole input path.
 local function setDriverEnabled(record: DriverRecord, enabled: boolean)
 	local driver = record.instance
 	if not driver.Parent then
@@ -346,8 +335,6 @@ local function setDriverEnabled(record: DriverRecord, enabled: boolean)
 	end
 end
 
--- During normal animation, body parts should not collide with the world because the Humanoid controller handles motion.
--- In ragdoll mode, collisions are enabled so physics, not animation, decides how limbs settle.
 local function setPartRagdollCollision(part: BasePart, enabled: boolean)
 	part.CanCollide = enabled
 	part.CanTouch = enabled
@@ -361,8 +348,6 @@ local function configureCharacterPart(part: BasePart)
 	part.Massless = false
 end
 
--- Hands and feet are small, so invisible welded colliders make their contact more forgiving without changing the avatar's
--- visible appearance. They stay disabled until ragdoll mode to avoid interfering with normal movement.
 local function createEndCollider(controller: Controller, limb: BasePart, spec)
 	local collider = Instance.new("Part")
 	collider.Name = spec.name
@@ -388,8 +373,6 @@ local function createEndCollider(controller: Controller, limb: BasePart, spec)
 	table.insert(controller.colliders, collider)
 end
 
--- Recovery dampens accumulated ragdoll velocity before giving control back to the Humanoid. Without this, the character
--- can pop upright while still carrying the momentum from the physics simulation.
 local function setCharacterAssemblyVelocity(character: Model, multiplier: number)
 	for _, object in character:GetDescendants() do
 		if object:IsA("BasePart") then
@@ -404,7 +387,7 @@ local function alignRootUpright(rootPart: BasePart)
 	rootPart.CFrame = CFrame.new(rootPart.Position + Vector3.new(0, 1.5, 0)) * CFrame.Angles(0, yaw, 0)
 end
 
--- Do not build ragdoll data until the avatar, Humanoid, and joint drivers actually exist.
+-- Building before the rig finishes loading leaves missing limbs and joints.
 local function waitForCharacterReady(character: Model)
 	return Promise.new(function(resolve, reject, onCancel)
 		local cancelled = false
@@ -433,8 +416,6 @@ local function waitForCharacterReady(character: Model)
 	end)
 end
 
--- Construction creates all per-character resources immediately, then stores their cleanup handlers on the controller.
--- If the character disappears mid-game, LinkToInstance lets Janitor tear down those resources automatically.
 function RagdollController.new(character: Model, humanoid: Humanoid, rootPart: BasePart): Controller
 	local self = setmetatable({}, RagdollController) :: any
 	self.character = character
@@ -459,29 +440,24 @@ function RagdollController.new(character: Model, humanoid: Humanoid, rootPart: B
 end
 
 function RagdollController:build()
-	-- Runtime objects live under the character, so temporary parts and constraints follow its lifetime.
+	-- Everything made here belongs to this character and gets removed on respawn.
 	self.character:SetAttribute(RAGDOLL_ATTRIBUTE, false)
 	self.humanoid.BreakJointsOnDeath = false
 	self.humanoid.RequiresNeck = false
 
-	-- The original avatar parts start non-collidable so walking, jumping, and animations remain Humanoid-driven until
-	-- the ragdoll state explicitly hands control to physics.
 	for _, object in self.character:GetDescendants() do
 		if object:IsA("BasePart") then
 			configureCharacterPart(object)
 		end
 	end
 
-	-- Classic Motor6D rigs need generated sockets because their animation joints are not physical constraints by default.
-	-- Each saved driver record lets disable/enable swap control between animation and ragdoll physics.
+	-- Old rigs use motors; newer ones may use AnimationConstraint. Both end up in the same driver list.
 	for _, motor in collectMotorDrivers(self.character) do
 		local socket = createMotorSocket(self, motor)
 		table.insert(self.sockets, socket)
 		table.insert(self.drivers, { name = motor.Name, instance = motor, kind = "Motor6D", originalEnabled = motor.Enabled })
 	end
 
-	-- Constraint-based rigs reuse or create sockets around existing animation attachments. The same driver list is used
-	-- later so recovery can restore the exact enabled state captured during setup.
 	for _, driver in collectAnimationDrivers(self.character) do
 		local socket = createAnimationSocket(self, driver)
 		if socket then
@@ -493,8 +469,7 @@ function RagdollController:build()
 		table.insert(self.drivers, { name = driver.Name, instance = driver, kind = "AnimationConstraint", originalEnabled = if ok then enabled else true })
 	end
 
-	-- End colliders are created once during setup and toggled later. Creating them ahead of time avoids runtime hitches
-	-- when the player presses the ragdoll key or dies.
+	-- Hands and feet are small enough to clip through the floor, so give them larger invisible hitboxes.
 	for limbName, spec in END_COLLIDER_SPECS do
 		local limb = getBasePart(self.character, limbName)
 		if limb then
@@ -502,13 +477,10 @@ function RagdollController:build()
 		end
 	end
 
-	-- Death forces ragdoll on because the Humanoid should stop trying to recover, but the body should still fall naturally.
 	self.janitor:Add(self.humanoid.Died:Connect(function()
 		self:enable()
 	end), "Disconnect")
 
-	-- The attribute is treated as the requested state, so input, death, or future systems can all drive the same transition
-	-- path without duplicating enable/disable logic.
 	self.janitor:Add(self.character:GetAttributeChangedSignal(RAGDOLL_ATTRIBUTE):Connect(function()
 		local requested = self.character:GetAttribute(RAGDOLL_ATTRIBUTE) == true
 		if requested then
@@ -518,8 +490,6 @@ function RagdollController:build()
 		end
 	end), "Disconnect")
 
-	-- Heartbeat keeps the Humanoid in Physics while ragdolled. Roblox can occasionally push live humanoids back toward
-	-- controlled states, so the controller refreshes the state at a low frequency instead of every frame.
 	self.janitor:Add(RunService.Heartbeat:Connect(function()
 		self:heartbeat()
 	end), "Disconnect")
@@ -529,6 +499,7 @@ function RagdollController:heartbeat()
 	if not self.ragdolled then
 		return
 	end
+	-- Roblox sometimes tries to return a living Humanoid to a controlled state.
 	local now = os.clock()
 	if now - self.lastPhysicsPulse < PHYSICS_PULSE_INTERVAL then
 		return
@@ -539,8 +510,6 @@ function RagdollController:heartbeat()
 	end
 end
 
--- These three setters separate the pieces of the state transition: sockets provide physical motion, drivers provide
--- animation control, and end colliders provide contact stability. Keeping them separate makes enable/disable ordering clear.
 function RagdollController:setSocketsEnabled(enabled: boolean)
 	for _, socket in self.sockets do
 		if socket.Parent then
@@ -564,7 +533,7 @@ function RagdollController:setEndCollidersEnabled(enabled: boolean)
 end
 
 function RagdollController:enable()
-	-- When ragdoll starts, animation drivers turn off and physics sockets take over the body.
+	-- Animation drives the body normally; the sockets drive it in ragdoll mode.
 	if self.ragdolled then
 		return
 	end
@@ -579,7 +548,7 @@ function RagdollController:enable()
 end
 
 function RagdollController:disable()
-	-- When recovering, restore the joint drivers first, then damp velocity and bring the Humanoid back up.
+	-- Kill most of the stored momentum first, otherwise standing up can launch the player.
 	if not self.ragdolled then
 		return
 	end
@@ -598,8 +567,6 @@ function RagdollController:disable()
 	self.character:SetAttribute(RAGDOLL_ATTRIBUTE, false)
 end
 
--- Toggle delegates to enable/disable so all guard clauses stay in one place. For example, disable refuses to recover
--- a dead Humanoid, while enable ignores repeated requests.
 function RagdollController:toggle()
 	if self.ragdolled then
 		self:disable()
@@ -608,8 +575,6 @@ function RagdollController:toggle()
 	end
 end
 
--- Cleanup restores normal character control before destroying generated objects. This matters when respawning while
--- ragdolled, because the old controller should not leave animation drivers disabled on a still-live character.
 function RagdollController:destroy()
 	self:disabledBeforeDestroy()
 	self.janitor:Destroy()
@@ -625,7 +590,7 @@ function RagdollController:disabledBeforeDestroy()
 	end
 end
 
--- Each respawn gets a fresh ragdoll setup for the new Character model.
+-- Every respawn needs a fresh set of attachments and connections.
 local function attachCharacter(character: Model)
 	characterJanitor:Cleanup()
 	activeController = nil
@@ -641,8 +606,6 @@ local function attachCharacter(character: Model)
 	characterJanitor:AddPromise(setupPromise)
 end
 
--- Input can arrive before the asynchronous character setup finishes. This guard prevents a nil controller error and
--- gives a useful warning if the player presses the key too early after spawning.
 local function toggleActiveController()
 	if activeController then
 		activeController:toggle()
@@ -651,34 +614,59 @@ local function toggleActiveController()
 	end
 end
 
--- ContextActionService handles window focus changes more reliably than raw InputBegan here.
-local function bindToggleAction()
-	ContextActionService:UnbindAction(TOGGLE_ACTION_NAME)
-	ContextActionService:BindActionAtPriority(TOGGLE_ACTION_NAME, function(_, inputState)
-		if inputState ~= Enum.UserInputState.Begin then
-			return Enum.ContextActionResult.Sink
-		end
-		toggleActiveController()
-		return Enum.ContextActionResult.Sink
-	end, false, TOGGLE_ACTION_PRIORITY, TOGGLE_KEY)
+local function stopToggleHaptic()
+	pcall(HapticService.SetMotor, HapticService, Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Small, 0)
 end
 
--- The script may start after the character already exists, so handle both the current character and future respawns.
--- Both paths flow through attachCharacter to keep setup and cleanup behavior identical.
+-- Unsupported controllers simply skip the pulse.
+local function pulseToggleHaptic()
+	local ok, supported = pcall(
+		HapticService.IsVibrationSupported,
+		HapticService,
+		Enum.UserInputType.Gamepad1,
+		Enum.VibrationMotor.Small
+	)
+	if not ok or not supported then
+		return
+	end
+	pcall(HapticService.SetMotor, HapticService, Enum.UserInputType.Gamepad1, Enum.VibrationMotor.Small, 0.45)
+	task.delay(HAPTIC_DURATION, stopToggleHaptic)
+end
+
+local function handleToggleAction(_actionName: string, inputState: Enum.UserInputState): Enum.ContextActionResult
+	if inputState ~= Enum.UserInputState.Begin then
+		return Enum.ContextActionResult.Sink
+	end
+	toggleActiveController()
+	pulseToggleHaptic()
+	return Enum.ContextActionResult.Sink
+end
+
+-- One action covers keyboard, gamepad and the touch button created by ContextActionService.
+local function bindToggleAction()
+	ContextActionService:UnbindAction(TOGGLE_ACTION_NAME)
+	ContextActionService:BindActionAtPriority(
+		TOGGLE_ACTION_NAME,
+		handleToggleAction,
+		true,
+		TOGGLE_ACTION_PRIORITY,
+		TOGGLE_KEY,
+		TOGGLE_GAMEPAD_KEY
+	)
+	ContextActionService:SetTitle(TOGGLE_ACTION_NAME, "Ragdoll")
+	ContextActionService:SetPosition(TOGGLE_ACTION_NAME, TOUCH_BUTTON_POSITION)
+end
+
 if LOCAL_PLAYER.Character then
 	attachCharacter(LOCAL_PLAYER.Character)
 end
 
-rootJanitor:Add(LOCAL_PLAYER.CharacterAdded:Connect(function(character)
-	attachCharacter(character)
-end), "Disconnect")
+rootJanitor:Add(LOCAL_PLAYER.CharacterAdded:Connect(attachCharacter), "Disconnect")
 
 bindToggleAction()
 rootJanitor:Add(function()
 	ContextActionService:UnbindAction(TOGGLE_ACTION_NAME)
 end, true)
 
-rootJanitor:Add(UserInputService.WindowFocused:Connect(function()
-	-- After alt-tab or minimizing, Studio can lose input bindings, so refresh this one on focus.
-	bindToggleAction()
-end), "Disconnect")
+-- Studio can occasionally drop a binding after an alt-tab.
+rootJanitor:Add(UserInputService.WindowFocused:Connect(bindToggleAction), "Disconnect")
