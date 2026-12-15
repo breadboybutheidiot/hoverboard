@@ -29,8 +29,7 @@ local HAPTIC_DURATION = 0.08
 local SETUP_TIMEOUT = 12
 local PHYSICS_PULSE_INTERVAL = 0.2
 
--- Wait for the full body before building joints
--- R15 parts do not always arrive in the same frame.
+-- Waiting for full body before building joints
 local REQUIRED_R15_PARTS = {
 	"HumanoidRootPart",
 	"Head",
@@ -51,7 +50,7 @@ local REQUIRED_R15_PARTS = {
 }
 
 -- Joint limits are kept per joint because one set of angles looks bad on elbows/knees
--- Mostly visual tuning. The limits stop elbows and knees from folding backwards.
+-- Mostly visual stuff, the limits stop elbows and knees from folding backwards
 local JOINT_LIMITS: {[string]: {upper: number, twistLower: number, twistUpper: number, friction: number, radius: number}} = {
 	Neck = { upper = 35, twistLower = -35, twistUpper = 35, friction = 70, radius = 0.08 },
 	Waist = { upper = 35, twistLower = -25, twistUpper = 25, friction = 85, radius = 0.1 },
@@ -70,8 +69,7 @@ local JOINT_LIMITS: {[string]: {upper: number, twistLower: number, twistUpper: n
 	RightAnkle = { upper = 35, twistLower = -25, twistUpper = 25, friction = 30, radius = 0.06 },
 }
 
--- Extra hand/foot colliders help small limbs stay above the floor
--- minSize is there for small avatar packages
+-- Extra hand and foot colliders help small limbs stay upper the floor
 local END_COLLIDER_SPECS: {[string]: {name: string, scale: Vector3, minSize: Vector3, offset: CFrame}} = {
 	LeftHand = { name = "LeftHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
 	RightHand = { name = "RightHandEndCollider", scale = Vector3.new(1.15, 1.15, 1.15), minSize = Vector3.new(0.55, 0.55, 0.55), offset = CFrame.new(0, -0.05, 0) },
@@ -79,7 +77,7 @@ local END_COLLIDER_SPECS: {[string]: {name: string, scale: Vector3, minSize: Vec
 	RightFoot = { name = "RightFootEndCollider", scale = Vector3.new(1.1, 1, 1.25), minSize = Vector3.new(0.75, 0.45, 0.95), offset = CFrame.new(0, -0.08, -0.08) },
 }
 
--- Store the old Enabled state so it can be restored after ragdoll
+-- Store the old enablee state so it can be restored after ragdoll
 type DriverRecord = {
 	name: string,
 	instance: Instance,
@@ -117,7 +115,7 @@ local function getJointLimits(jointName: string)
 	return JOINT_LIMITS[jointName] or { upper = 45, twistLower = -45, twistUpper = 45, friction = 40, radius = 0.06 }
 end
 
--- Do not touch unrelated Motor6Ds from tools/accessories
+-- Do not touch unrelated Motor6Ds from tools and hats
 local function isSupportedJointName(jointName: string): boolean
 	return jointName == "Root" or JOINT_LIMITS[jointName] ~= nil
 end
@@ -139,7 +137,7 @@ local function getBasePart(character: Model, partName: string): BasePart?
 	return nil
 end
 
--- Missing one limb can leave the constraint chain half-built
+-- Missing one limb can leave the constraint chain half made
 local function allRequiredPartsReady(character: Model): boolean
 	for _, partName in REQUIRED_R15_PARTS do
 		if not getBasePart(character, partName) then
@@ -149,7 +147,7 @@ local function allRequiredPartsReady(character: Model): boolean
 	return true
 end
 
--- This setup is R15-only
+-- this one for r15 only
 local function getHumanoid(character: Model): Humanoid?
 	local humanoid = character:FindFirstChildOfClass("Humanoid")
 	if humanoid and humanoid.RigType == Enum.HumanoidRigType.R15 then
@@ -163,7 +161,6 @@ local function getRootPart(character: Model): BasePart?
 end
 
 -- pcall also keeps custom avatar setups from breaking the whole controller
--- AnimationConstraint is newer than Motor6D, so read its attachments defensively.
 local function safeGetAnimationAttachment(animationConstraint: Instance, propertyName: string): Attachment?
 	local ok, value = pcall(function()
 		return (animationConstraint :: any)[propertyName]
@@ -262,7 +259,6 @@ local function findSocketNearAttachment(parent: Instance?, socketName: string, a
 end
 
 -- Only scan the whole character if the nearby lookup failed
--- Usually the socket sits next to an attachment. This is the slower fallback for custom rigs.
 local function findSocketInCharacter(
 	character: Model,
 	socketName: string,
@@ -280,7 +276,6 @@ local function findSocketInCharacter(
 	return nil
 end
 
--- Reuse a matching socket if the avatar already has one
 local function findExistingAnimationSocket(character: Model, driver: Instance): BallSocketConstraint?
 	local attachment0 = safeGetAnimationAttachment(driver, "Attachment0")
 	local attachment1 = safeGetAnimationAttachment(driver, "Attachment1")
@@ -299,8 +294,7 @@ local function findExistingAnimationSocket(character: Model, driver: Instance): 
 	return findSocketInCharacter(character, socketName, attachment0, attachment1)
 end
 
--- C0/C1 become the attachment frames used by the BallSocket
--- Motor6D is not a physical joint. These attachments copy its pivot so the socket can take over.
+-- C0 and C1 become the attachment frames used by BallSocket
 local function createMotorSocket(controller: Controller, motor: Motor6D): BallSocketConstraint
 	local attachment0 = Instance.new("Attachment")
 	attachment0.Name = motor.Name .. "LocalRagdollAttachment0"
@@ -328,7 +322,6 @@ local function createMotorSocket(controller: Controller, motor: Motor6D): BallSo
 end
 
 -- AnimationConstraint already gives us the attachments, so only make a socket if needed
--- Some avatars already have the right socket. Reusing it avoids two constraints fighting each other.
 local function createAnimationSocket(controller: Controller, driver: Instance): BallSocketConstraint?
 	local existing = findExistingAnimationSocket(controller.character, driver)
 	if existing then
@@ -352,7 +345,7 @@ local function createAnimationSocket(controller: Controller, driver: Instance): 
 	return socket
 end
 
--- AnimationConstraint access can fail on odd rigs, so keep this guarded
+-- AnimationConstraint access can fail on odd rigs, so keep this defended
 local function setDriverEnabled(record: DriverRecord, enabled: boolean)
 	local driver = record.instance
 	if not driver.Parent then
@@ -372,7 +365,6 @@ local function setPartRagdollCollision(part: BasePart, enabled: boolean)
 	part.CanQuery = enabled
 end
 
--- Original body parts stay non-collidable; helper colliders handle hands/feet
 local function configureCharacterPart(part: BasePart)
 	part.CanCollide = false
 	part.CanTouch = true
@@ -416,14 +408,12 @@ local function setCharacterAssemblyVelocity(character: Model, multiplier: number
 	end
 end
 
--- Keep yaw, remove ragdoll tilt and lift the root a little off the floor
 local function alignRootUpright(rootPart: BasePart)
 	local _, yaw = rootPart.CFrame:ToEulerAnglesYXZ()
 	rootPart.CFrame = CFrame.new(rootPart.Position + Vector3.new(0, 1.5, 0)) * CFrame.Angles(0, yaw, 0)
 end
 
--- Setup can be cancelled by a respawn and has a timeout for broken/incomplete rigs
--- Building before the rig finishes loading leaves missing limbs and joints.
+-- Setup can be cancelled by a respawn and has a timeout for incomplete rigs
 local function waitForCharacterReady(character: Model)
 	return Promise.new(function(resolve, reject, onCancel)
 		local cancelled = false
